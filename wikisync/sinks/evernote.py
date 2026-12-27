@@ -163,7 +163,7 @@ class EvernoteSink(Sink):
         )
         parts = [header, meta]
         if edit.comment:
-            parts.append(f'<div style="margin-bottom:4px;color:#444444;">Summary: <i>{_esc(edit.comment)}</i></div>')
+            parts.append(f'<div style="margin-bottom:4px;">Summary: <i>{_esc(edit.comment)}</i></div>')
         parts.append(self._render_diff(diff))
         parts.append(
             '<div style="font-size:10px;color:#777777;margin-top:12px;">'
