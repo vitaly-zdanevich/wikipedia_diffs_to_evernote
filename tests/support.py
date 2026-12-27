@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from io import BytesIO
 
 import requests
 
@@ -64,6 +65,15 @@ class FakeResp:
         return self._json
 
 
+def image_response(body: bytes, mime='image/jpeg', status=200) -> requests.Response:
+    """Exercise requests' streaming and response cleanup with an in-memory body."""
+    response = requests.Response()
+    response.status_code = status
+    response.headers['Content-Type'] = mime
+    response.raw = BytesIO(body)
+    return response
+
+
 class FakeSession:
     """Returns queued FakeResp objects (a list) or computes one via callable(payload)."""
 
@@ -72,7 +82,7 @@ class FakeSession:
         self.calls = []
         self.headers = {}
 
-    def get(self, url, params=None, timeout=None):
+    def get(self, url, params=None, timeout=None, **kwargs):
         self.calls.append(('GET', url, params))
         return self._next(params)
 

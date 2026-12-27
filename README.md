@@ -72,6 +72,13 @@ removed lines use `−` with a red background, added lines use `+` with a green
 background, and unchanged context remains neutral. New pages show their wikitext as
 added content. There is no divider before the diff.
 
+When an edit adds an image embed such as `[[File:Map.svg|thumb]]` or
+`[[Файл:Photo.jpg|міні]]`, Evernote shows the thumbnail above the diff. The sync
+requests 500-pixel-wide thumbnails from Wikimedia and attaches the returned files
+unchanged. It checks up to five new image titles per edit, including new pages,
+and skips caption-only changes. If a thumbnail is unavailable, exceeds 2 MiB, or
+isn't a JPEG, PNG, or GIF, the note still includes the text diff.
+
 Every Evernote note ends with a small “Note created by
 [wikipedia_diffs_to_evernote](https://github.com/vitaly-zdanevich/wikipedia_diffs_to_evernote)”
 footer. Set the `EVERNOTE_TAGS` repository variable to `wikipedia_diff` to apply the

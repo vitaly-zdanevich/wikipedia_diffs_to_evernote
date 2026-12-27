@@ -18,7 +18,7 @@ from copy import deepcopy
 from lxml import etree
 from lxml import html as lhtml
 
-from .models import Edit
+from .models import DiffContent, Edit
 
 log = logging.getLogger(__name__)
 
@@ -117,6 +117,52 @@ def diff_rows_to_xhtml(rows_html: str) -> str:
 
 def _tds_with(tds: list, token: str) -> list:
     return [td for td in tds if token in _classes(td)]
+
+
+# Let the source wiki resolve localized namespaces such as Файл. A leading
+# colon, as in [[:File:...]], makes a plain link.
+_INACTIVE_WIKITEXT = re.compile(r'<!--.*?(?:-->|\Z)|<nowiki>.*?(?:</nowiki>|\Z)', re.IGNORECASE | re.DOTALL)
+_IMAGE_LINK = re.compile(
+    r'\[\[([^][|{}:#<>\n]+):([^][|{}#<>\n]+\.(?:jpe?g|png|gif|svg|webp|tiff?|avif))\s*(?=\||\]\])',
+    re.IGNORECASE,
+)
+
+
+def _image_titles(text: str) -> dict[str, str]:
+    titles = {}
+    for namespace, name in _IMAGE_LINK.findall(_INACTIVE_WIKITEXT.sub('', text)):
+        if not namespace.strip():
+            continue
+        name = ' '.join(name.replace('_', ' ').split())
+        key = name[0].upper() + name[1:]
+        titles[key] = f'{namespace.strip()}:{name}'
+    return titles
+
+
+def added_image_titles(diff: DiffContent) -> list[str]:
+    """Find new file embeds, ignoring context, moves and caption-only changes."""
+    if not diff.html or '[[' not in diff.html:
+        return []
+    if diff.kind == 'newpage':
+        return list(_image_titles(diff.html).values())
+    if diff.kind != 'diff':
+        return []
+
+    try:
+        table = lhtml.fragment_fromstring(f'<table>{diff.html}</table>')
+    except (etree.LxmlError, ValueError):
+        # Leave malformed diffs to the sink's usual rendering fallback.
+        return []
+    added = {}
+    deleted = set()
+    for td in table.iter('td'):
+        classes = _classes(td)
+        # Read the whole cell: <ins> and <del> may wrap only part of a filename.
+        if 'diff-addedline' in classes:
+            added.update(_image_titles(td.text_content()))
+        elif 'diff-deletedline' in classes:
+            deleted.update(_image_titles(td.text_content()))
+    return [title for name, title in added.items() if name not in deleted]
 
 
 def diff_rows_to_text(rows_html: str, max_lines: int = 400) -> str:

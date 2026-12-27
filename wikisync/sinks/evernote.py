@@ -8,6 +8,7 @@ modern Python.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from xml.sax.saxutils import escape, quoteattr
 
@@ -16,12 +17,13 @@ import thrift.transport.THttpClient as THttpClient
 from evernote.edam.error.ttypes import EDAMUserException
 from evernote.edam.notestore import NoteStore
 from evernote.edam.notestore.ttypes import NoteFilter, NotesMetadataResultSpec
-from evernote.edam.type.ttypes import Note, NoteAttributes, Notebook
+from evernote.edam.type.ttypes import Data, Note, NoteAttributes, Notebook, Resource, ResourceAttributes
 from evernote.edam.userstore import UserStore
 
 from .. import render
-from ..config import env_bool
+from ..config import env_bool, wikipedia_user_agent
 from ..models import DiffContent, Edit
+from ..wikipedia import Wikipedia
 from .base import Sink
 
 log = logging.getLogger(__name__)
@@ -56,15 +58,28 @@ def _search_phrase(value: str) -> str:
     return value.replace('\\', '\\\\').replace('"', '\\"')
 
 
+class _EvernoteProtocol(TBinaryProtocol.TBinaryProtocol):
+    """evernote3 encodes text itself and uses the same Thrift fields for raw image bytes."""
+
+    # Standalone Thrift splits binary and text; the copy bundled with evernote3
+    # already reads and writes bytes via readString/writeString.
+    if hasattr(TBinaryProtocol.TBinaryProtocol, 'readBinary'):
+        readString = TBinaryProtocol.TBinaryProtocol.readBinary
+
+        def writeString(self, value):
+            self.writeBinary(value.encode('utf-8') if isinstance(value, str) else value)
+
+
 class EvernoteSink(Sink):
     name = 'evernote'
 
-    def __init__(self, token, notebook=None, service_host='www.evernote.com', dedup=True, tags=None):
+    def __init__(self, token, notebook=None, service_host='www.evernote.com', dedup=True, tags=None, user_agent=None):
         self.token = token
         self.notebook_name = notebook
         self.service_host = service_host
         self.dedup = dedup
         self.tags = tags or []
+        self.user_agent = wikipedia_user_agent(user_agent)
         self._note_store = None
         self._notebook_guid = None
 
@@ -84,17 +99,16 @@ class EvernoteSink(Sink):
             service_host=service_host,
             dedup=dedup,
             tags=tags,
+            user_agent=env.get('WIKIPEDIA_USER_AGENT'),
         )
 
     # --- Thrift plumbing --------------------------------------------------
     def _store(self) -> NoteStore.Client:
         if self._note_store is None:
             user_store_uri = f'https://{self.service_host}/edam/user'
-            user_store = UserStore.Client(TBinaryProtocol.TBinaryProtocol(THttpClient.THttpClient(user_store_uri)))
+            user_store = UserStore.Client(_EvernoteProtocol(THttpClient.THttpClient(user_store_uri)))
             note_store_url = user_store.getNoteStoreUrl(self.token)
-            self._note_store = NoteStore.Client(
-                TBinaryProtocol.TBinaryProtocol(THttpClient.THttpClient(note_store_url))
-            )
+            self._note_store = NoteStore.Client(_EvernoteProtocol(THttpClient.THttpClient(note_store_url)))
         return self._note_store
 
     def _resolve_notebook(self) -> str | None:
@@ -130,7 +144,10 @@ class EvernoteSink(Sink):
     def export(self, edit: Edit, diff: DiffContent, title: str) -> None:
         note = Note()
         note.title = title
-        note.content = self._build_enml(edit, diff)
+        resources = self._image_resources(edit, diff)
+        if resources:
+            note.resources = resources
+        note.content = self._build_enml(edit, diff, resources)
         attributes = NoteAttributes()
         attributes.sourceURL = edit.diff_url
         attributes.sourceApplication = 'diffs_to_evernote'
@@ -142,8 +159,24 @@ class EvernoteSink(Sink):
             note.tagNames = list(self.tags)
         self._store().createNote(self.token, note)
 
+    def _image_resources(self, edit: Edit, diff: DiffContent) -> list[Resource]:
+        titles = render.added_image_titles(diff)
+        if not titles:
+            return []
+        wiki = Wikipedia(edit.host, self.user_agent, timeout=10)
+        resources = {}
+        for image in wiki.fetch_thumbnails(titles):
+            # Evernote requires the binary MD5 in Data and its hex form in en-media.
+            digest = hashlib.md5(image.body, usedforsecurity=False).digest()
+            resources[digest] = Resource(
+                data=Data(body=image.body, size=len(image.body), bodyHash=digest),
+                mime=image.mime,
+                attributes=ResourceAttributes(sourceURL=image.source_url),
+            )
+        return list(resources.values())
+
     # --- ENML construction ------------------------------------------------
-    def _build_enml(self, edit: Edit, diff: DiffContent) -> str:
+    def _build_enml(self, edit: Edit, diff: DiffContent, resources: list[Resource] | None = None) -> str:
         sign_color = _size_color(edit.sizediff)
         flags = []
         if edit.is_new:
@@ -164,6 +197,8 @@ class EvernoteSink(Sink):
         parts = [header, meta]
         if edit.comment:
             parts.append(f'<div style="margin-bottom:4px;">Summary: <i>{_esc(edit.comment)}</i></div>')
+        for resource in resources or []:
+            parts.append(f'<div><en-media type={_attr(resource.mime)} hash="{resource.data.bodyHash.hex()}"/></div>')
         parts.append(self._render_diff(diff))
         parts.append(
             '<div style="font-size:10px;color:#777777;margin-top:12px;">'

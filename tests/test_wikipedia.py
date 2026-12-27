@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import pytest
 import requests
 
-from tests.support import FakeResp, FakeSession, make_edit
+from tests.support import FakeResp, FakeSession, image_response, make_edit
 from wikisync import wikipedia as wp
 from wikisync.wikipedia import Wikipedia
 
@@ -114,3 +114,35 @@ def test_default_session_has_retry_adapter():
     adapter = w.session.get_adapter('https://en.wikipedia.org/w/api.php')
     assert adapter.max_retries.total == 5
     assert 429 in adapter.max_retries.status_forcelist
+
+
+def test_thumbnails_skip_missing_external_failed_and_oversized_images(monkeypatch):
+    monkeypatch.setattr(wp, '_MAX_THUMB_BYTES', 8)
+    base = 'https://upload.wikimedia.org/wikipedia/commons/thumb/'
+    pages = [
+        {'imageinfo': [{'url': base + 'original.jpg'}]},
+        {'imageinfo': [{'thumburl': 'https://example.org/other.jpg'}]},
+        {'imageinfo': [{'thumburl': base + 'failed.jpg'}]},
+        {'imageinfo': [{'thumburl': base + 'large.gif'}]},
+        {'imageinfo': [{'thumburl': base + 'map.svg.png'}]},
+    ]
+    wiki = _wiki(
+        [
+            FakeResp({'query': {'pages': pages}}),
+            image_response(b'', status=404),
+            image_response(b'x' * 9, 'image/gif'),
+            image_response(b'png', 'image/png; charset=binary'),
+        ]
+    )
+    titles = [f'File:{n}.jpg' for n in range(10)]
+    assert list(wiki.fetch_thumbnails(titles)) == [wp.Thumbnail('image/png', b'png', None)]
+    assert wiki.session.calls[0][2]['titles'] == '|'.join(titles[:5])
+    downloads = [call[1] for call in wiki.session.calls[1:]]
+    assert downloads == [base + name for name in ('failed.jpg', 'large.gif', 'map.svg.png')]
+
+
+@pytest.mark.parametrize('mime,body', [('text/html', b'error'), ('image/jpeg', b'')])
+def test_thumbnails_skip_non_image_and_empty_responses(mime, body):
+    page = {'imageinfo': [{'thumburl': 'https://thumb.wikimedia.org/test.jpg'}]}
+    wiki = _wiki([FakeResp({'query': {'pages': [page]}}), image_response(body, mime)])
+    assert list(wiki.fetch_thumbnails(['File:Test.jpg'])) == []

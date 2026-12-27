@@ -1,4 +1,4 @@
-"""Thin MediaWiki API client: list a user's contributions and fetch diffs.
+"""Thin MediaWiki API client: list a user's contributions and fetch diffs and thumbnails.
 
 No authentication required. Uses formatversion=2 for clean JSON shapes.
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime
 
 import requests
@@ -20,6 +21,9 @@ log = logging.getLogger(__name__)
 # Safety valve: never page through more than this many contributions in one run.
 _HARD_CAP = 5000
 _PAGE_SIZE = 500
+_MAX_THUMBNAILS = 5
+_MAX_THUMB_BYTES = 2 * 1024 * 1024
+_THUMB_HOSTS = ('https://thumb.wikimedia.org/', 'https://upload.wikimedia.org/')
 
 # Retry transient failures (429 rate-limit, 5xx) with exponential backoff,
 # honouring any Retry-After header. GitHub-hosted runners share IPs that the
@@ -31,6 +35,13 @@ _RETRY = Retry(
     allowed_methods=frozenset({'GET'}),
     respect_retry_after_header=True,
 )
+
+
+@dataclass(frozen=True)
+class Thumbnail:
+    mime: str
+    body: bytes
+    source_url: str | None
 
 
 def _past_boundary(edit: Edit, since_revid: int | None, cutoff: datetime | None) -> bool:
@@ -128,3 +139,50 @@ class Wikipedia:
         )
         wikitext = data.get('parse', {}).get('wikitext')
         return DiffContent('newpage', wikitext) if wikitext else DiffContent('unavailable')
+
+    def fetch_thumbnails(self, titles: list[str]) -> Iterator[Thumbnail]:
+        """Ask the source wiki for Wikimedia thumbnails, including shared Commons files."""
+        if not titles:
+            return
+        try:
+            data = self._get(
+                {
+                    'action': 'query',
+                    'prop': 'imageinfo',
+                    'titles': '|'.join(titles[:_MAX_THUMBNAILS]),
+                    'redirects': 1,
+                    'iiprop': 'url',
+                    'iiurlwidth': 500,
+                }
+            )
+        except (requests.RequestException, RuntimeError) as exc:
+            log.warning('Thumbnail lookup failed on %s: %s', self.host, exc)
+            return
+
+        for page in data.get('query', {}).get('pages', []):
+            # Shared files may be marked "missing" locally but still have imageinfo.
+            if not page.get('imageinfo'):
+                continue
+            try:
+                thumbnail = self._download_thumbnail(page['imageinfo'][0])
+            except requests.RequestException as exc:
+                log.warning('Thumbnail download failed for %s: %s', page.get('title'), exc)
+                continue
+            if thumbnail:
+                yield thumbnail
+
+    def _download_thumbnail(self, info: dict) -> Thumbnail | None:
+        url = info.get('thumburl') or ''
+        if not url.startswith(_THUMB_HOSTS):
+            return None
+        with self.session.get(url, timeout=self.timeout, stream=True, allow_redirects=False) as response:
+            response.raise_for_status()
+            mime = response.headers.get('Content-Type', '').partition(';')[0].strip().lower()
+            if response.status_code != 200 or mime not in {'image/jpeg', 'image/png', 'image/gif'}:
+                return None
+            body = bytearray()
+            for chunk in response.iter_content(64 * 1024):
+                body.extend(chunk)
+                if len(body) > _MAX_THUMB_BYTES:
+                    return None
+            return Thumbnail(mime, bytes(body), info.get('descriptionurl')) if body else None

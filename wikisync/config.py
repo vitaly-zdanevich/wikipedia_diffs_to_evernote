@@ -34,6 +34,10 @@ _DEFAULT_UA = 'wikipedia-diffs-to-evernote/1.0 (+https://github.com/vitaly-zdane
 _DEFAULT_TITLE = '[{lang}] {title} ({sizediff:+d} B)'
 
 
+def wikipedia_user_agent(value: str | None) -> str:
+    return (value or '').strip() or _DEFAULT_UA
+
+
 @dataclass
 class Config:
     username: str
@@ -72,7 +76,7 @@ class Config:
             max_edits=_int(env.get('MAX_EDITS_PER_RUN'), 50),
             first_run_lookback_days=_int(env.get('FIRST_RUN_LOOKBACK_DAYS'), 7),
             state_file=(env.get('STATE_FILE') or 'state.json').strip(),
-            user_agent=(env.get('WIKIPEDIA_USER_AGENT') or '').strip() or _DEFAULT_UA,
+            user_agent=wikipedia_user_agent(env.get('WIKIPEDIA_USER_AGENT')),
             note_title_template=(env.get('NOTE_TITLE_TEMPLATE') or '').strip() or _DEFAULT_TITLE,
             log_level=(env.get('LOG_LEVEL') or 'INFO').strip().upper(),
         )

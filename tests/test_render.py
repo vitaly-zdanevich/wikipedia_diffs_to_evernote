@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 
 from tests.support import SAMPLE_ROWS
 from wikisync import render
-from wikisync.models import Edit
+from wikisync.models import DiffContent, Edit
 
 
 def test_xhtml_is_well_formed_and_inline_styled():
@@ -40,6 +40,30 @@ def test_text_diff_has_unified_markers():
     assert any(line.startswith('@@') for line in lines)
     assert any(line.startswith('-') for line in lines)
     assert any(line.startswith('+') for line in lines)
+
+
+def test_added_images_ignore_context_removals_and_caption_changes():
+    rows = """
+    <tr><td class="diff-context">[[File:Context.jpg]]</td></tr>
+    <tr><td class="diff-deletedline">[[File:Removed.png]]</td></tr>
+    <tr>
+      <td class="diff-deletedline">[[Image:Old_photo.jpg|<del>Old</del>]]</td>
+      <td class="diff-addedline">[[File:Old photo.jpg|<ins>New</ins>]]</td>
+    </tr>
+    <tr>
+      <td class="diff-deletedline">[[Файл:Вільня 186<del>2</del>.jpg|міні]]</td>
+      <td class="diff-addedline diff-side-added"><div>[[Файл:Вільня 186<ins>3</ins>.jpg|міні]]</div></td>
+    </tr>
+    <tr><td class="diff-addedline">[[File:A &amp; B.svg]] [[File:A_&amp;_B.svg|thumb]]</td></tr>
+    """
+    assert render.added_image_titles(DiffContent('diff', rows)) == ['Файл:Вільня 1863.jpg', 'File:A & B.svg']
+
+
+def test_new_page_images_exclude_plain_links():
+    text = '[[Выява:Кніга.JPG|міні|Caption]] [[Image:Map.png]] [[:File:Link.jpg]] [[Article]] [[File:Song.ogg]]'
+    text += '<!-- [[File:Hidden.jpg]] --> <nowiki>[[File:Example.svg]]</nowiki>'
+    assert render.added_image_titles(DiffContent('newpage', text)) == ['Выява:Кніга.JPG', 'Image:Map.png']
+    assert render.added_image_titles(DiffContent('unavailable')) == []
 
 
 def _edit(**kw):

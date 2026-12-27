@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+from io import BytesIO
 from xml.etree import ElementTree as ET
 
 import pytest
+import requests
 from evernote.edam.error.ttypes import EDAMUserException
 
-from tests.support import SAMPLE_ROWS, FakeNoteStore, make_edit
+from tests.support import SAMPLE_ROWS, FakeNoteStore, FakeResp, image_response, make_edit
 from wikisync.models import DiffContent
 from wikisync.sinks import evernote as ev
 from wikisync.sinks.evernote import EvernoteSink
@@ -77,7 +80,69 @@ def test_export_creates_note():
     assert token == 'tok' and note.title == 'My Title'
     assert note.attributes.sourceURL.startswith('https://en.wikipedia.org/w/index.php')
     assert note.tagNames == ['wikipedia']
+    assert not note.resources
     ET.fromstring(note.content.encode('utf-8'))
+
+
+def test_export_attaches_commons_thumbnail_and_preserves_bytes_over_thrift(monkeypatch):
+    title = 'Файл:January Uprising (Vilnius 3 June 1863).jpg'
+    rows = f'<tr><td class="diff-addedline"><div>[[{title}|міні|Падпольная адозва]]</div></td></tr>'
+    url = 'https://thumb.wikimedia.org/wikipedia/commons/thumb/f/f3/January_Uprising.jpg/500px-thumbnail.jpg'
+    source = 'https://commons.wikimedia.org/wiki/File:January_Uprising.jpg'
+    jpeg = b'\xff\xd8\xff\xdb\x00C\x80\xff\xd9'
+
+    def get(session, target, **kwargs):
+        assert session.headers['User-Agent'] == 'TestSync/1.0'
+        if target == 'https://be-tarask.wikipedia.org/w/api.php':
+            params = kwargs['params']
+            assert params['prop'] == 'imageinfo' and params['iiurlwidth'] == 500
+            assert params['titles'] == title
+            page = {'missing': True, 'imageinfo': [{'thumburl': url, 'descriptionurl': source}]}
+            return FakeResp({'query': {'pages': [page]}})
+        assert target == url and kwargs['stream'] and not kwargs['allow_redirects']
+        return image_response(jpeg)
+
+    monkeypatch.setattr(requests.Session, 'get', get)
+    sink = EvernoteSink.from_env({'EVERNOTE_DEV_TOKEN': 'tok', 'WIKIPEDIA_USER_AGENT': 'TestSync/1.0'}, dedup=True)
+    sink._note_store = FakeNoteStore()
+    edit = make_edit(host='be-tarask.wikipedia.org', title='Станіслаў Ішора')
+    sink.export(edit, DiffContent('diff', rows), edit.title)
+    note = sink._note_store.created[0][1]
+
+    # Round-trip through the actual SDK. The generated Thrift bindings handle
+    # both UTF-8 text and arbitrary binary data via their string methods.
+    class Buffer(BytesIO):
+        readAll = BytesIO.read
+
+    buffer = Buffer()
+    note.write(ev._EvernoteProtocol(buffer))
+    buffer.seek(0)
+    saved = ev.Note()
+    saved.read(ev._EvernoteProtocol(buffer))
+    assert saved.title == edit.title and title in saved.content
+    assert saved.attributes.sourceURL == edit.diff_url
+    (resource,) = saved.resources
+    digest = hashlib.md5(jpeg, usedforsecurity=False).digest()
+    assert resource.data.body == jpeg and resource.data.size == len(jpeg)
+    assert resource.mime == 'image/jpeg' and resource.data.bodyHash == digest
+    assert resource.attributes.sourceURL == source
+    (media,) = ET.fromstring(saved.content).iter('en-media')
+    assert media.attrib == {'type': resource.mime, 'hash': digest.hex()}
+    _assert_repo_footer(saved.content)
+
+
+def test_thumbnail_lookup_failure_keeps_note(monkeypatch):
+    def timeout(*args, **kwargs):
+        raise requests.Timeout('unavailable')
+
+    monkeypatch.setattr(requests.Session, 'get', timeout)
+    sink = _sink()
+    sink._note_store = FakeNoteStore()
+    text = '[[File:Example.jpg|thumb]]'
+    sink.export(make_edit(is_new=True, parentid=0), DiffContent('newpage', text), 'New')
+    note = sink._note_store.created[0][1]
+    assert text in note.content and '<en-media' not in note.content
+    assert not note.resources
 
 
 def test_export_uses_revision_only_diff_url_for_unicode_title():
@@ -161,7 +226,6 @@ def test_store_builds_thrift_clients(monkeypatch):
     monkeypatch.setattr(ev.UserStore, 'Client', FakeUserStoreClient)
     monkeypatch.setattr(ev.NoteStore, 'Client', FakeNoteStoreClient)
     monkeypatch.setattr(ev.THttpClient, 'THttpClient', lambda uri: ('http', uri))
-    monkeypatch.setattr(ev.TBinaryProtocol, 'TBinaryProtocol', lambda http: ('proto', http))
 
     store = _sink()._store()
     assert isinstance(store, FakeNoteStoreClient)
